@@ -1,0 +1,46 @@
+[project]
+name = "spec-harness"
+version = "0.1.0"
+description = "Stateless design specification harness (Pydantic + claude -p)"
+requires-python = ">=3.15"
+dependencies = [
+    "pydantic>=2.14",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.17",
+    "ty>=1.0",
+]
+
+[project.scripts]
+spec-harness = "spec_harness.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spec_harness"]
+
+[tool.ruff]
+target-version = "py315"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+# Japanese prose legitimately uses fullwidth parentheses.
+allowed-confusables = ["（", "）"]
+
+[tool.ty.environment]
+python-version = "3.15"
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ty.rules]
+unused-ignore-comment = "error"
+redundant-cast = "error"
+possibly-missing-attribute = "error"
+possibly-missing-import = "error"

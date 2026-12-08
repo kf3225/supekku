@@ -1,0 +1,71 @@
+// Japanese Layer 1 vocabulary. Plain phrases only: never regular expressions.
+// Projects adjust these per category with lint.vocab.ja.add / remove in .spec-harness.jsonc.
+{
+  // Matched only in headings: ^#{1,6}\s*(?:...)
+  "forbidden_headings": [
+    "変更履歴",
+    "改訂履歴",
+    "更新履歴",
+    "決定事項",
+    "検討経緯",
+    "今後の予定",
+    "ロードマップ",
+    "設計判断"
+  ],
+  // Past / before-after wording
+  "past_diff_phrases": [
+    "もともと",
+    "以前は",
+    "従来",
+    "旧仕様",
+    "旧：",
+    "旧:",
+    "変更前",
+    "変更後",
+    "から移行",
+    "を廃止し",
+    "だったが",
+    "であったが"
+  ],
+  // Provisional or future wording
+  "future_temporary_phrases": [
+    "対応予定",
+    "実装予定",
+    "追加予定",
+    "現時点では",
+    "暫定的",
+    "暫定",
+    "一旦",
+    "ひとまず",
+    "将来的には",
+    "MVPでは",
+    "初回リリースでは"
+  ],
+  // Decision narrative (ghosts of meetings)
+  "decision_ghost_phrases": [
+    "決定により",
+    "合意により",
+    "不採用",
+    "見送り",
+    "見送った",
+    "採用しないこととした",
+    "採用しない方針",
+    "却下"
+  ],
+  // Decision-meta verb stems; the rule only fires at sentence end: (?:stem)した[。.\s]*$
+  "past_meta_verb_stems": [
+    "採用",
+    "決定",
+    "変更",
+    "移行",
+    "廃止",
+    "追加",
+    "見送",
+    "合意"
+  ],
+  // References to decision records
+  "adr_reference_phrases": [
+    "意思決定記録",
+    "アーキテクチャ決定記録"
+  ]
+}

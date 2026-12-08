@@ -1,0 +1,53 @@
+// English Layer 1 vocabulary. Plain phrases only: never regular expressions.
+// Projects adjust these per category with lint.vocab.en.add / remove in .spec-harness.jsonc.
+{
+  // Matched only in headings: ^#{1,6}\s*(?:...), case-insensitive
+  "forbidden_headings": [
+    "Change Log",
+    "Changelog",
+    "Revision History",
+    "Decision Log",
+    "Roadmap",
+    "Future Work",
+    "Background & History",
+    "Rejected Alternatives"
+  ],
+  // Past / before-after wording
+  "past_diff_phrases": [
+    "previously",
+    "formerly",
+    "legacy behavior",
+    "migrated from",
+    "replaced the old",
+    "used to be",
+    "changed from"
+  ],
+  // Provisional or future wording
+  "future_temporary_phrases": [
+    "for now",
+    "temporarily",
+    "as a workaround",
+    "in the future",
+    "planned for",
+    "will be added",
+    "will be implemented",
+    "will be supported",
+    "going forward",
+    "in MVP",
+    "initial release only"
+  ],
+  // Decision narrative (ghosts of meetings)
+  "decision_ghost_phrases": [
+    "decided to",
+    "decided not to",
+    "we chose not to",
+    "rejected in favor of",
+    "not adopted",
+    "per the meeting",
+    "agreed on"
+  ],
+  // References to decision records
+  "adr_reference_phrases": [
+    "architecture decision record"
+  ]
+}

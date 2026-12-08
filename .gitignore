@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Environments
+.venv/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.ty/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+
+# spec-harness debug output
+.spec-harness-debug/
