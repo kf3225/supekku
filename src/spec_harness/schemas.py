@@ -1,8 +1,11 @@
 """Pydantic models that act as output contracts for the LLM calls."""
 
+import re
 from typing import Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
+
+from spec_harness.persist import AdrWrite, ExistingAdrLink, NewAdr
 
 
 class ExistingAdrSummary(BaseModel):
@@ -39,25 +42,50 @@ class ScoutReport(BaseModel):
 
 
 class AdrDraft(BaseModel):
-    """One design decision that cannot live in the spec as a present-tense fact."""
+    """LLM-facing ADR entry. Either a new ADR (``existing_adr_path`` is null) or a link to
+    an existing one, in which case only ``title``, ``existing_adr_path`` and
+    ``related_specs`` are needed. :meth:`to_adr_write` turns it into the domain type."""
 
     title: str
-    slug: str = Field(description="Lowercase ASCII words joined by hyphens.")
-    context: str = Field(description="Forces and background that led to the decision.")
-    decision: str
-    consequences: str
+    existing_adr_path: str | None = Field(
+        default=None,
+        description=(
+            "Path of an existing ADR this entry links to (relative to the repository root, "
+            "exactly as listed in the request). The harness only adds missing related_specs "
+            "to that file and never rewrites its body. None for a new ADR."
+        ),
+    )
+    slug: str = Field(default="", description="New ADR only: lowercase ASCII, hyphenated.")
+    context: str = Field(default="", description="New ADR only: forces behind the decision.")
+    decision: str = Field(default="", description="New ADR only: the decision itself.")
+    consequences: str = Field(default="", description="New ADR only.")
     rejected_alternatives: list[str] = Field(default_factory=list)
     related_specs: list[str] = Field(
         default_factory=list, description="Spec paths this ADR refers to."
     )
-    existing_adr_path: str | None = Field(
-        default=None,
-        description=(
-            "Path of an existing ADR this entry updates (relative to the repository root). "
-            "The harness only adds missing related_specs to it and never rewrites its body. "
-            "None for a new ADR."
-        ),
-    )
+
+    def to_adr_write(self) -> AdrWrite:
+        """Convert to the persistence sum type; raises :class:`ValueError` when inconsistent."""
+        for path in (*self.related_specs, self.existing_adr_path):
+            if path is not None and re.search(r"[\x00-\x1f\x7f]", path):
+                raise ValueError(f"ADR {self.title!r}: {path!r} is not a single-line path")
+        related = tuple(self.related_specs)
+        if self.existing_adr_path is not None:
+            return ExistingAdrLink(path=self.existing_adr_path, related_specs=related)
+        if not self.decision.strip():
+            raise ValueError(
+                f"ADR {self.title!r} has neither existing_adr_path nor a decision: link an "
+                "existing ADR or describe the new one"
+            )
+        return NewAdr(
+            title=self.title,
+            slug=self.slug or self.title,
+            context=self.context,
+            decision=self.decision,
+            consequences=self.consequences,
+            rejected_alternatives=tuple(self.rejected_alternatives),
+            related_specs=related,
+        )
 
 
 class SpecEditEntry(BaseModel):

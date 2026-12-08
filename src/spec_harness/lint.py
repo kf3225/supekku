@@ -9,14 +9,16 @@ There is deliberately no ``lint-disable`` syntax so the Writer cannot opt out.
 """
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib.resources import files
 from typing import Literal
 
 from spec_harness.config import VOCAB_CATEGORIES, HarnessConfig, VocabOverride
 from spec_harness.jsonc import loads_jsonc
 from spec_harness.locales import SupportedLanguage, normalize_language
+from spec_harness.markdown import mask_markdown
 
 Category = Literal[
     "forbidden_headings",
@@ -64,9 +66,6 @@ FIXES: frozendict[str, str] = frozendict(
     }
 )
 
-_MASKABLE = re.compile(r"`[^`\n]*`|https?://\S+")
-_FENCE_OPEN = re.compile(r"(`{3,}|~{3,})")
-
 
 @dataclass(frozen=True)
 class LintViolation:
@@ -96,8 +95,9 @@ class LintRule:
     heading_only: bool = False
 
 
+@lru_cache(maxsize=8)
 def load_vocab(lang: SupportedLanguage) -> frozendict[str, tuple[str, ...]]:
-    """Load the bundled vocabulary for ``lang`` from ``assets/vocab/<lang>.jsonc``."""
+    """Load the bundled vocabulary for ``lang`` from ``assets/vocab/<lang>.jsonc`` (cached)."""
     resource = files("spec_harness.assets").joinpath("vocab", f"{lang}.jsonc")
     data = loads_jsonc(resource.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -167,17 +167,19 @@ def _wrap_category(category: str, body: str, lang: SupportedLanguage) -> tuple[s
     return body, flags
 
 
-def build_rules(config: HarnessConfig, lang: SupportedLanguage | str) -> tuple[LintRule, ...]:
-    """Compile the vocabulary rules plus the format rules that apply to ``lang``."""
-    resolved: SupportedLanguage = normalize_language(lang)
-    vocab = merge_vocab(load_vocab(resolved), config.lint_vocab_overrides.get(resolved))
+@lru_cache(maxsize=64)
+def _compiled_rules(
+    lang: SupportedLanguage, adr_dir: str, override: VocabOverride | None
+) -> tuple[LintRule, ...]:
+    """Compile every rule once per (language, ADR directory, project override) combination."""
+    vocab = merge_vocab(load_vocab(lang), override)
     rules: list[LintRule] = []
     for category in VOCAB_CATEGORIES:
         items = vocab.get(category)
         if not items:
             continue
         code = VOCAB_RULE_CODES[category]
-        pattern, flags = _wrap_category(category, compile_vocab(items, resolved), resolved)
+        pattern, flags = _wrap_category(category, compile_vocab(items, lang), lang)
         rules.append(
             LintRule(
                 code=code,
@@ -186,12 +188,22 @@ def build_rules(config: HarnessConfig, lang: SupportedLanguage | str) -> tuple[L
                 heading_only=category == "forbidden_headings",
             )
         )
-    rules.extend(_format_rules(config, resolved))
+    rules.extend(_format_rules(adr_dir, lang))
     return tuple(rules)
 
 
-def _format_rules(config: HarnessConfig, lang: SupportedLanguage) -> list[LintRule]:
-    adr_dir = re.escape(config.adr_dir.rstrip("/")) + "/"
+def build_rules(config: HarnessConfig, lang: SupportedLanguage | str) -> tuple[LintRule, ...]:
+    """Compile the vocabulary rules plus the format rules that apply to ``lang``.
+
+    ``HarnessConfig`` itself is not hashable (``runner_options`` may hold lists), so the
+    cache uses only the language, ADR directory and vocabulary overrides.
+    """
+    resolved: SupportedLanguage = normalize_language(lang)
+    return _compiled_rules(resolved, config.adr_dir, config.lint_vocab_overrides.get(resolved))
+
+
+def _format_rules(adr_dir_value: str, lang: SupportedLanguage) -> list[LintRule]:
+    adr_dir = re.escape(adr_dir_value.rstrip("/")) + "/"
     rules = [
         LintRule(
             code="FORBIDDEN_ADR_HEADING",
@@ -243,65 +255,28 @@ def _format_rules(config: HarnessConfig, lang: SupportedLanguage) -> list[LintRu
     return rules
 
 
-def mask_markdown(text: str) -> list[str]:
-    """Return ``text`` line by line with frontmatter, code and URLs blanked.
-
-    Line numbers (1-based) and line lengths are preserved so violations point at the
-    original document.
-    """
-
-    def _blank(match: re.Match[str]) -> str:
-        return " " * len(match.group())
-
-    lines = text.split("\n")
-    masked = [_MASKABLE.sub(_blank, line) for line in lines]
-    start = 0
-    if lines and lines[0].strip() == "---":
-        for index in range(1, len(lines)):
-            if lines[index].strip() == "---":
-                for front in range(index + 1):
-                    masked[front] = ""
-                start = index + 1
-                break
-    in_fence = False
-    marker = ""
-    for index in range(start, len(lines)):
-        stripped = lines[index].lstrip()
-        if in_fence:
-            masked[index] = ""
-            if stripped.startswith(marker * 3):
-                in_fence = False
-            continue
-        opened = _FENCE_OPEN.match(stripped)
-        if opened is not None:
-            in_fence = True
-            marker = opened.group(1)[0]
-            masked[index] = ""
-    return masked
+def _rule_matches(line: str, number: int, rule: LintRule) -> Iterator[LintViolation]:
+    matches: Iterable[re.Match[str] | None] = (
+        (rule.pattern.match(line),) if rule.heading_only else rule.pattern.finditer(line)
+    )
+    for match in matches:
+        if match is not None:
+            yield LintViolation(
+                line=number,
+                code=rule.code,
+                matched=match.group().strip(),
+                line_text=line.strip(),
+                fix=rule.fix,
+            )
 
 
 def lint_text(text: str, rules: Iterable[LintRule]) -> list[LintViolation]:
     """Run ``rules`` over ``text`` and return violations ordered by line."""
-    lines = mask_markdown(text)
+    compiled = tuple(rules)
     violations: list[LintViolation] = []
-    for number, line in enumerate(lines, start=1):
-        for rule in rules:
-            matches = (
-                [rule.pattern.match(line)]
-                if rule.heading_only
-                else list(rule.pattern.finditer(line))
-            )
-            for match in matches:
-                if match is not None:
-                    violations.append(
-                        LintViolation(
-                            line=number,
-                            code=rule.code,
-                            matched=match.group().strip(),
-                            line_text=line.strip(),
-                            fix=rule.fix,
-                        )
-                    )
+    for number, line in enumerate(mask_markdown(text), start=1):
+        for rule in compiled:
+            violations.extend(_rule_matches(line, number, rule))
     return violations
 
 

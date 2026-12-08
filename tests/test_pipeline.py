@@ -1,5 +1,7 @@
+import asyncio
 import json
-from collections.abc import Callable, Sequence
+import os
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -12,6 +14,8 @@ from spec_harness.config import CONFIG_FILENAME, default_config, load_config
 from spec_harness.debug import DebugRecorder
 from spec_harness.locales import EN_PROFILE, JA_PROFILE
 from spec_harness.runners.base import RunnerError, RunnerResult, RunnerUsage
+from spec_harness.runners.claude_cli import ClaudeCliRunner
+from spec_harness.runners.registry import create_runner
 from spec_harness.schemas import ReviewResult, ScoutReport, SpecBundle
 from spec_harness.scout import SCOUT_MAX_TURNS
 from spec_harness.writer import ensure_target, resolve_language
@@ -254,7 +258,7 @@ def test_pass_writes_japanese_spec_and_adr(repo: Path, capsys: pytest.CaptureFix
     assert spec == CLEAN_SPEC_JA  # Clean Rewrite, trailing newline added
     assert MARKER not in spec and "edit_log" not in spec and "変更履歴" not in spec
     adr_text = (repo / "docs" / "adr" / "0001-use-jwt.md").read_text(encoding="utf-8")
-    assert "related_specs:\n  - docs/specs/auth.md\n" in adr_text
+    assert 'related_specs:\n  - "docs/specs/auth.md"\n' in adr_text
     assert "# ADR-0001: Use JWT" in adr_text
     assert MARKER not in adr_text
 
@@ -431,7 +435,9 @@ def test_layer2_spec_loss_is_sent_back_to_writer(
     assert "# Reviewer feedback (round 1)" in second_writer.user_prompt
     assert "[SPEC_LOSS / Blocking]" in second_writer.user_prompt
     assert "Restore the line" in second_writer.user_prompt
-    assert "Your previous draft" not in second_writer.user_prompt  # a new draft, not a lint patch
+    assert (
+        "# Your previous draft\n<<<PREVIOUS\n" + SPEC_MISSING_TIMEOUT in second_writer.user_prompt
+    )
 
 
 def test_spec_loss_warning_alone_does_not_fail(
@@ -701,7 +707,7 @@ def test_existing_adr_is_linked_not_rewritten(
     assert result["written"] == [str(repo / TARGET), str(existing_adr)]
     text = existing_adr.read_text(encoding="utf-8")
     assert "Hand-written." in text
-    assert "related_specs:\n  - docs/specs/payments.md\n  - docs/specs/auth.md\n---" in text
+    assert 'related_specs:\n  - docs/specs/payments.md\n  - "docs/specs/auth.md"\n---' in text
     assert "## Context" not in text
     assert sorted(path.name for path in (repo / "docs" / "adr").iterdir()) == ["0002-lock-order.md"]
     (writer,) = runner.calls(SpecBundle)
@@ -771,9 +777,10 @@ def test_path_and_instruction_errors_exit_2(
     )
     debug_dir = tmp_path / "debug"
     cases = [
-        (["--spec", "../evil.md", "--instruction", "update"], "must stay inside"),
+        (["--spec", "../evil.md", "--instruction", "update"], "without '..'"),
         (["--spec", "docs/adr/0001-x.md", "--instruction", "update"], "must stay inside"),
-        (["--spec", "docs/specs/keep.md", "--instruction", "   "], "empty"),
+        (["--spec", "docs/specs", "--instruction", "update"], "not a directory"),
+        (["--spec", "docs/specs/keep.md", "--instruction", ""], "empty"),
         (
             ["--spec", "docs/specs/keep.md", "--instruction-file", str(tmp_path / "missing.md")],
             "No such file",
@@ -788,6 +795,7 @@ def test_path_and_instruction_errors_exit_2(
         assert rc == 2, args
         payload = parse_json_after_logs(captured.err)
         assert payload["status"] == "ERROR" and payload["written"] == []
+        assert payload["spec_path"] == args[1]
         assert message in payload["error"]
         assert payload["debug_dir"] == str(debug_dir)
     assert runner.turns == []  # the LLM is never called for invalid input
@@ -822,3 +830,162 @@ def test_unknown_runner_provider_exits_2(repo: Path, capsys: pytest.CaptureFixtu
     rc = cli.main(["run", "--spec", TARGET, "--instruction", "x", "--repo-root", str(repo)])
     assert rc == 2
     assert "Unknown runner provider" in capsys.readouterr().err
+
+
+# ADR entries are validated before anything is persisted ---------------------------
+
+
+def test_broken_adr_entries_are_sent_back_to_the_writer(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A hallucinated existing_adr_path or a new ADR without a decision is never persisted."""
+    broken = bundle_payload(
+        CLEAN_SPEC_JA,
+        adrs=[
+            adr("Lock order", "", existing_adr_path="docs/adr/0009-missing.md"),
+            adr("No decision", "no-decision", decision=""),
+        ],
+    )
+    runner = FakeRunner(
+        scripted(
+            scout_payload(),
+            [broken, bundle_payload(CLEAN_SPEC_JA, adrs=[adr("Use JWT", "use-jwt")])],
+            [review_payload()],
+        )
+    )
+    rc, result, _ = run(repo, runner, capsys)
+    assert rc == 0 and result["lint_attempts"] == 2
+    second = runner.calls(SpecBundle)[1]
+    assert "# Problems in the ADR entries of your previous draft" in second.user_prompt
+    assert "'docs/adr/0009-missing.md' does not exist" in second.user_prompt
+    assert "'No decision' has neither existing_adr_path nor a decision" in second.user_prompt
+    assert "# Layer 1 lint violations" not in second.user_prompt
+    assert (repo / "docs" / "adr" / "0001-use-jwt.md").is_file()
+    assert not (repo / "docs" / "adr" / "0009-missing.md").exists()
+    assert not (repo / "docs" / "adr" / "0002-no-decision.md").exists()
+
+
+def test_broken_adr_entries_exhaust_the_retries(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    broken = bundle_payload(CLEAN_SPEC_JA, adrs=[adr("Lock order", "", existing_adr_path="x.md")])
+    runner = FakeRunner(scripted(scout_payload(), [broken], []))
+    rc, result, _ = run(repo, runner, capsys, "--max-lint-retries", "0")
+    assert rc == 1
+    assert result["status"] == "LAYER1_LINT_EXHAUSTED"
+    assert result["violations"] == []
+    assert result["usage"]["input_tokens"] == 200
+    assert result["problems"] and "must stay inside" in result["problems"][0]
+    assert result["written"] == [] and not (repo / TARGET).exists()
+
+
+# Claude CLI runner plumbing (no real claude binary needed) ------------------------
+
+
+@pytest.fixture
+def sleepy_cli(tmp_path: Path) -> Path:
+    script = tmp_path / "fake-claude.sh"
+    script.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def test_claude_cli_command_and_env() -> None:
+    runner = ClaudeCliRunner(cli_path="/opt/claude", extra_args=("--verbose",))
+    command = runner.build_command(
+        binary="/opt/claude",
+        model="sonnet",
+        schema="{}",
+        system_prompt="SYS",
+        read_only_tools=False,
+        max_turns=2,
+    )
+    assert command[:2] == ["/opt/claude", "-p"]
+    assert command[command.index("--tools") + 1] == ""
+    assert command[command.index("--max-turns") + 1] == "5"  # never below the minimum
+    assert command[command.index("--setting-sources") + 1] == ""
+    assert command[command.index("--system-prompt") + 1] == "SYS"
+    assert command[-1] == "--verbose"
+    readonly = runner.build_command(
+        binary="x", model="m", schema="{}", system_prompt="s", read_only_tools=True, max_turns=14
+    )
+    assert readonly[readonly.index("--tools") + 1] == "Read,Grep,Glob"
+    assert readonly[readonly.index("--max-turns") + 1] == "14"
+    assert ClaudeCliRunner.build_env({"CLAUDECODE": "1", "PATH": "/bin"}) == {"PATH": "/bin"}
+
+
+def test_claude_cli_rejects_flag_like_models_before_spawning() -> None:
+    async def scenario() -> None:
+        with pytest.raises(RunnerError, match="Invalid model alias"):
+            await ClaudeCliRunner(cli_path="/nonexistent/claude").run_structured(
+                response_model=ScoutReport,
+                system_prompt="s",
+                user_prompt="u",
+                model="--dangerously-skip-permissions",
+            )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancellation"])
+def test_claude_cli_reaps_interrupted_process(
+    sleepy_cli: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    async def scenario() -> None:
+        started: asyncio.Future[asyncio.subprocess.Process] = (
+            asyncio.get_running_loop().create_future()
+        )
+        spawn = asyncio.create_subprocess_exec
+
+        async def record_spawn(
+            program: str,
+            *args: str,
+            cwd: Path | None,
+            env: Mapping[str, str],
+            stdin: int,
+            stdout: int,
+            stderr: int,
+        ) -> asyncio.subprocess.Process:
+            process = await spawn(
+                program, *args, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr
+            )
+            started.set_result(process)
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", record_spawn)
+        runner = ClaudeCliRunner(cli_path=str(sleepy_cli), timeout_sec=0.5)
+        task = asyncio.create_task(
+            runner.run_structured(
+                response_model=ScoutReport, system_prompt="s", user_prompt="u", model="haiku"
+            )
+        )
+        process = await asyncio.wait_for(started, timeout=5)
+        error, message = (asyncio.CancelledError, None) if cancel else (RunnerError, "timed out")
+        if cancel:
+            task.cancel()
+        try:
+            with pytest.raises(error, match=message):
+                await task
+            with pytest.raises(ProcessLookupError):
+                os.kill(process.pid, 0)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+
+    asyncio.run(scenario())
+
+
+def test_create_runner_uses_trusted_machine_options(tmp_path: Path) -> None:
+    config = replace(
+        default_config(tmp_path),
+        runner_options=frozendict({"cli_path": "/opt/claude", "extra_args": ["--verbose"]}),
+        timeout_sec=7,
+    )
+    runner = create_runner(config)
+    assert isinstance(runner, ClaudeCliRunner)
+    assert runner.resolve_binary() == "/opt/claude"
+    with pytest.raises(ValueError, match="cli_path must be a string"):
+        create_runner(replace(config, runner_options=frozendict({"cli_path": 42})))
+    with pytest.raises(ValueError, match="extra_args must be a list"):
+        create_runner(replace(config, runner_options=frozendict({"extra_args": "--verbose"})))

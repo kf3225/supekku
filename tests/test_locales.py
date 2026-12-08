@@ -97,3 +97,8 @@ def test_detect_language_offline_handles_unterminated_frontmatter_and_fences() -
     assert detect_language_offline("---\ntitle: 日本語\n") == "en"
     assert detect_language_offline("```\n日本語\n") == "en"
     assert detect_language_offline("") == "en"
+
+
+def test_detect_language_offline_ignores_taller_fences() -> None:
+    markdown = "# Title\n\n````text\n```\nこれはコード内の日本語です\n```\n````\n\nEnglish prose.\n"
+    assert detect_language_offline(markdown) == "en"

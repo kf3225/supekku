@@ -56,18 +56,6 @@ spec draft is a true Timeless Snapshot. You never rewrite the draft; you report 
 """
 
 
-class Layer2ReviewExhaustedError(RuntimeError):
-    """The reviewer still fails the draft after every round."""
-
-    def __init__(self, *, review: ReviewResult, rounds: int) -> None:
-        blocking = sum(1 for finding in review.findings if finding.severity == "Blocking")
-        super().__init__(
-            f"Layer 2 review still fails ({blocking} blocking) after {rounds} round(s)"
-        )
-        self.review = review
-        self.rounds = rounds
-
-
 @dataclass(frozen=True)
 class ReviewerResult:
     """Review verdict plus the usage of the call that produced it."""

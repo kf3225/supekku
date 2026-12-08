@@ -8,6 +8,7 @@ from spec_harness.config import HarnessConfig
 from spec_harness.debug import DebugRecorder, unified_diff_text
 from spec_harness.lint import LintViolation, format_violations, lint_spec_markdown
 from spec_harness.locales import LanguageProfile, SupportedLanguage, normalize_language
+from spec_harness.persist import AdrWrite, ExistingAdrLink, resolve_existing_adr
 from spec_harness.runners.base import AgentRunner, RunnerError, RunnerUsage
 from spec_harness.schemas import ScoutReport, SpecBundle
 
@@ -26,9 +27,11 @@ You do not write files; you return a SpecBundle and the harness persists it.
   consequences, rejected_alternatives, related_specs, existing_adr_path. Return [] when
   there are none.
   - New ADR: existing_adr_path is null; the harness numbers and writes it from your text.
+    Fill at least title and decision.
   - Existing ADR (listed in the request) that this spec depends on: set existing_adr_path
-    to its path and copy its title. The harness only adds this spec to that ADR's
-    related_specs and never rewrites its body, so do not re-draft it.
+    to its exact path and copy its title; the other fields may stay empty. The harness
+    only adds this spec to that ADR's related_specs and never rewrites its body, so do
+    not re-draft it. Never invent a path that is not in the request.
 - discarded_noise: everything you removed under triage 4, one short item per entry.
 - edit_log: one SpecEditEntry per edit you made while producing the spec, so a human can
   review what changed and why. Record every one of them, especially when updating an
@@ -86,17 +89,24 @@ You do not write files; you return a SpecBundle and the harness persists it.
 
 
 class Layer1LintExhaustedError(RuntimeError):
-    """The Layer 1 lint still reports violations after every retry."""
+    """The Layer 1 lint or the ADR link validation still reports problems after every retry."""
 
     def __init__(
-        self, *, violations: list[LintViolation], bundle: SpecBundle | None, attempts: int
+        self,
+        *,
+        violations: list[LintViolation],
+        problems: list[str],
+        attempts: int,
+        usage: RunnerUsage,
     ) -> None:
         super().__init__(
-            f"Layer 1 lint still reports {len(violations)} violation(s) after {attempts} attempt(s)"
+            f"Layer 1 lint still reports {len(violations)} violation(s) and {len(problems)} "
+            f"ADR problem(s) after {attempts} attempt(s)"
         )
         self.violations = violations
-        self.bundle = bundle
+        self.problems = problems
         self.attempts = attempts
+        self.usage = usage
 
 
 @dataclass(frozen=True)
@@ -104,6 +114,7 @@ class WriterResult:
     """Clean bundle from the Writer plus cumulative usage."""
 
     bundle: SpecBundle
+    adrs: tuple[AdrWrite, ...]
     usage: RunnerUsage
     lint_attempts: int
     last_label: str
@@ -139,6 +150,23 @@ def ensure_target(bundle: SpecBundle, target_spec_path: str) -> SpecBundle:
     return SpecBundle.model_validate({**bundle.model_dump(), "target_spec_path": target_spec_path})
 
 
+def _prepare_adrs(
+    bundle: SpecBundle, *, repo_root: Path, config: HarnessConfig
+) -> tuple[tuple[AdrWrite, ...], list[str]]:
+    adrs: list[AdrWrite] = []
+    problems: list[str] = []
+    for draft in bundle.adrs:
+        try:
+            adr = draft.to_adr_write()
+            if isinstance(adr, ExistingAdrLink):
+                resolve_existing_adr(repo_root, config.adr_dir, adr.path)
+        except ValueError as exc:
+            problems.append(str(exc))
+        else:
+            adrs.append(adr)
+    return tuple(adrs), problems
+
+
 def build_writer_user_prompt(
     *,
     repo_root: Path,
@@ -149,6 +177,7 @@ def build_writer_user_prompt(
     hints: Sequence[Path],
     previous_spec: str | None,
     lint_violations: list[LintViolation] | None,
+    adr_problems: list[str] | None,
     review_feedback: str | None,
 ) -> str:
     """Render the Writer user prompt; retry context is appended only when present."""
@@ -189,6 +218,12 @@ def build_writer_user_prompt(
             + format_violations(lint_violations)
             + "\n"
         )
+    if adr_problems:
+        sections.append(
+            "# Problems in the ADR entries of your previous draft (fix every one)\n"
+            + "\n".join(f"- {problem}" for problem in adr_problems)
+            + "\n"
+        )
     if previous_spec is not None:
         sections.append(f"# Your previous draft\n<<<PREVIOUS\n{previous_spec}\nPREVIOUS\n")
     sections.append(
@@ -216,7 +251,11 @@ async def write_bundle(
     max_lint_retries: int | None = None,
     recorder: DebugRecorder | None = None,
 ) -> WriterResult:
-    """Generate and lint-repair the bundle. Raises :class:`Layer1LintExhaustedError`."""
+    """Generate and lint-repair the bundle. Raises :class:`Layer1LintExhaustedError`.
+
+    From review round 2 on, the Writer sees the previous round's draft next to the
+    reviewer feedback.
+    """
     retries = max(config.layer1_lint_retries if max_lint_retries is None else max_lint_retries, 0)
     system_prompt = build_writer_system_prompt(profile)
     usage = RunnerUsage()
@@ -227,8 +266,8 @@ async def write_bundle(
     )
     base_label = f"attempt:{previous_label}" if previous_label else f"existing:{target_spec_path}"
     lint_violations: list[LintViolation] | None = None
-    previous_spec: str | None = None
-    last_bundle: SpecBundle | None = None
+    adr_problems: list[str] | None = None
+    previous_spec = previous_bundle.spec_markdown if previous_bundle is not None else None
     for attempt in range(1, retries + 2):
         label = f"r{review_round}_l{attempt}"
         user_prompt = build_writer_user_prompt(
@@ -240,6 +279,7 @@ async def write_bundle(
             hints=hints,
             previous_spec=previous_spec,
             lint_violations=lint_violations,
+            adr_problems=adr_problems,
             review_feedback=review_feedback,
         )
         try:
@@ -256,30 +296,45 @@ async def write_bundle(
             if recorder is not None:
                 recorder.record_raw(f"writer_{label}", stdout=exc.raw_stdout, stderr=exc.raw_stderr)
             raise
-        bundle = ensure_target(result.output, target_spec_path)
-        usage += result.usage
-        diff = unified_diff_text(
-            base_markdown, bundle.spec_markdown, fromfile=base_label, tofile=f"attempt:{label}"
-        )
-        violations = lint_spec_markdown(bundle.spec_markdown, config=config, lang=profile.code)
         if recorder is not None:
             recorder.record_raw(
                 f"writer_{label}", stdout=result.raw_stdout, stderr=result.raw_stderr
+            )
+        bundle = ensure_target(result.output, target_spec_path)
+        usage += result.usage
+        violations = lint_spec_markdown(bundle.spec_markdown, config=config, lang=profile.code)
+        adrs, problems = _prepare_adrs(bundle, repo_root=repo_root, config=config)
+        if recorder is not None and recorder.enabled:
+            diff = unified_diff_text(
+                base_markdown, bundle.spec_markdown, fromfile=base_label, tofile=f"attempt:{label}"
+            )
+            report = "\n".join(
+                part
+                for part in (
+                    format_violations(violations) if violations else "",
+                    "\n".join(problems),
+                )
+                if part
             )
             recorder.record_attempt(
                 label,
                 spec_markdown=bundle.spec_markdown,
                 bundle=bundle.model_dump(mode="json"),
                 diff=diff,
-                lint_report=format_violations(violations) if violations else None,
+                lint_report=report or None,
             )
-        if not violations:
-            return WriterResult(bundle=bundle, usage=usage, lint_attempts=attempt, last_label=label)
+        if not violations and not problems:
+            return WriterResult(
+                bundle=bundle, adrs=adrs, usage=usage, lint_attempts=attempt, last_label=label
+            )
         lint_violations = violations
+        adr_problems = problems
         previous_spec = bundle.spec_markdown
         base_markdown = bundle.spec_markdown
         base_label = f"attempt:{label}"
-        last_bundle = bundle
     raise Layer1LintExhaustedError(
-        violations=lint_violations or [], bundle=last_bundle, attempts=retries + 1
+        violations=lint_violations or [],
+        problems=adr_problems or [],
+        attempts=retries + 1,
+        usage=usage,
     )

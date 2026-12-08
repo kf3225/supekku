@@ -1,6 +1,7 @@
 """``claude -p --output-format json --json-schema`` runner backend."""
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -11,10 +12,18 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from spec_harness.config import validate_model
 from spec_harness.runners.base import RunnerError, RunnerResult, RunnerUsage
 
 READ_ONLY_TOOLS = "Read,Grep,Glob"
 MIN_TURNS = 5
+
+
+async def _terminate(proc: asyncio.subprocess.Process) -> None:
+    """Kill ``proc`` and reap it; safe to call on an already-exited process."""
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    await proc.wait()
 
 
 def _as_int(value: object) -> int:
@@ -42,13 +51,13 @@ class ClaudeCliRunner:
     def resolve_binary(self) -> str:
         """Return the CLI path, preferring ``cli_path`` over a PATH lookup."""
         if self._cli_path:
-            return self._cli_path
+            return str(Path(self._cli_path).expanduser().absolute())
         found = shutil.which("claude")
         if found is None:
             raise RunnerError(
                 "claude CLI not found on PATH; install it or set runner.options.cli_path"
             )
-        return found
+        return str(Path(found).absolute())
 
     def build_command(
         self,
@@ -128,6 +137,10 @@ class ClaudeCliRunner:
         cwd: Path | None = None,
         max_turns: int = 5,
     ) -> RunnerResult[T]:
+        try:
+            model = validate_model(model, name="model")
+        except ValueError as exc:
+            raise RunnerError(f"Invalid model alias: {exc}") from exc
         binary = self.resolve_binary()
         schema = json.dumps(response_model.model_json_schema())
         command = self.build_command(
@@ -154,11 +167,13 @@ class ClaudeCliRunner:
                 proc.communicate(user_prompt.encode("utf-8")), timeout=self._timeout_sec
             )
         except TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await _terminate(proc)
             raise RunnerError(f"claude CLI timed out after {self._timeout_sec}s") from None
+        except BaseException:
+            await _terminate(proc)  # cancellation must not leave the CLI running
+            raise
         if not isinstance(stdout_b, bytes) or not isinstance(stderr_b, bytes):
-            proc.kill()
+            await _terminate(proc)
             raise RunnerError("claude CLI produced non-byte output")
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")

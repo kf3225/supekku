@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from spec_harness.locales import en, ja
+from spec_harness.markdown import strip_non_prose
 
 SupportedLanguage = Literal["ja", "en"]
 
@@ -38,9 +39,7 @@ EN_PROFILE = LanguageProfile(
 
 PROFILES: frozendict[str, LanguageProfile] = frozendict({"ja": JA_PROFILE, "en": EN_PROFILE})
 
-_KANA = re.compile(r"[\u3040-\u30ff]")
-_FENCE_OPEN = re.compile(r"(`{3,}|~{3,})")
-_INLINE_CODE = re.compile(r"`[^`\n]*`")
+_KANA = re.compile("[\u3040-\u30ff]")
 
 
 def normalize_language(raw: str) -> SupportedLanguage:
@@ -58,33 +57,6 @@ def normalize_language(raw: str) -> SupportedLanguage:
 def get_language_profile(lang: str) -> LanguageProfile:
     """Return the profile for ``lang`` after :func:`normalize_language`."""
     return PROFILES[normalize_language(lang)]
-
-
-def strip_non_prose(markdown: str) -> str:
-    """Drop frontmatter, fenced code blocks and inline code from ``markdown``."""
-    lines = markdown.split("\n")
-    kept: list[str] = []
-    start = 0
-    if lines and lines[0].strip() == "---":
-        for index in range(1, len(lines)):
-            if lines[index].strip() == "---":
-                start = index + 1
-                break
-    in_fence = False
-    marker = ""
-    for line in lines[start:]:
-        stripped = line.lstrip()
-        if in_fence:
-            if stripped.startswith(marker * 3):
-                in_fence = False
-            continue
-        opened = _FENCE_OPEN.match(stripped)
-        if opened is not None:
-            in_fence = True
-            marker = opened.group(1)[0]
-            continue
-        kept.append(_INLINE_CODE.sub("", line))
-    return "\n".join(kept)
 
 
 def detect_language_offline(markdown: str) -> SupportedLanguage:

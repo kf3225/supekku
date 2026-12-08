@@ -1,25 +1,55 @@
-"""Host (calling-agent) integration contract."""
+"""Host adapters translate between tool events, decisions, and host-specific responses."""
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
-
-HookEventKind = Literal["write_file", "shell_command", "other"]
+from typing import Protocol
 
 
 @dataclass(frozen=True)
-class HookEvent:
-    """Normalised PreToolUse payload, independent of the host's wire format."""
+class WriteFileEvent:
+    """The agent is about to create or modify ``target_path``."""
 
-    kind: HookEventKind
     tool_name: str
-    target_path: str = ""
-    command: str = ""
+    target_path: str
+
+
+@dataclass(frozen=True)
+class ShellCommandEvent:
+    """The agent is about to run ``command`` in a shell."""
+
+    tool_name: str
+    command: str
+
+
+@dataclass(frozen=True)
+class OtherToolEvent:
+    """Any tool the harness does not police."""
+
+    tool_name: str
+
+
+type HookEvent = WriteFileEvent | ShellCommandEvent | OtherToolEvent
+
+
+@dataclass(frozen=True)
+class Allow:
+    """Let the tool call proceed."""
+
+
+@dataclass(frozen=True)
+class Deny:
+    """Block the tool call; ``message`` is fed back to the model by the host."""
+
+    target: str
+    message: str
+
+
+type HookDecision = Allow | Deny
 
 
 @dataclass(frozen=True)
 class HookResponse:
-    """Hook decision: ``exit_code`` 0 allows, 2 denies with ``stderr`` fed back to the model."""
+    """Process responses in the selected host's hook protocol."""
 
     exit_code: int = 0
     stdout: str = ""

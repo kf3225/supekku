@@ -5,7 +5,13 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from spec_harness.hosts.base import HookEvent, HookResponse
+from spec_harness.hosts.base import (
+    HookEvent,
+    HookResponse,
+    OtherToolEvent,
+    ShellCommandEvent,
+    WriteFileEvent,
+)
 from spec_harness.persist import atomic_write_text
 
 SKILL_NAME = "stateless-spec-writer"
@@ -13,7 +19,6 @@ SKILL_DIR = Path(".claude/skills") / SKILL_NAME
 SETTINGS_PATH = Path(".claude/settings.json")
 HOOK_MATCHER = "Write|Edit|MultiEdit|Bash"
 HOOK_COMMAND = "spec-harness hook --host claude"
-WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit"})
 
 
 def read_skill_template() -> str:
@@ -74,29 +79,24 @@ class ClaudeHost:
 
     def parse_hook_input(self, raw: str) -> HookEvent:
         """Normalise a Claude Code PreToolUse JSON payload."""
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid hook input JSON: {exc}") from exc
+        data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("Hook input must be a JSON object")
-        tool_name = str(data.get("tool_name", ""))
+        tool_name = data.get("tool_name")
         tool_input = data.get("tool_input", {})
-        if not isinstance(tool_input, dict):
-            tool_input = {}
-        if tool_name in WRITE_TOOLS:
-            return HookEvent(
-                kind="write_file",
-                tool_name=tool_name,
-                target_path=str(tool_input.get("file_path", "")),
-            )
+        if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+            raise ValueError("Hook input must have a tool name and tool_input object")
+        if tool_name in ("Write", "Edit", "MultiEdit"):
+            path = tool_input.get("file_path")
+            if not isinstance(path, str):
+                raise ValueError("file_path must be a string")
+            return WriteFileEvent(tool_name=tool_name, target_path=path)
         if tool_name == "Bash":
-            return HookEvent(
-                kind="shell_command",
-                tool_name=tool_name,
-                command=str(tool_input.get("command", "")),
-            )
-        return HookEvent(kind="other", tool_name=tool_name)
+            command = tool_input.get("command")
+            if not isinstance(command, str):
+                raise ValueError("command must be a string")
+            return ShellCommandEvent(tool_name=tool_name, command=command)
+        return OtherToolEvent(tool_name=tool_name)
 
     def format_allow(self, message: str = "") -> HookResponse:
         return HookResponse(exit_code=0, stdout=message)

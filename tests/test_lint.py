@@ -289,3 +289,15 @@ def test_format_violations_is_llm_readable(config: HarnessConfig) -> None:
 def test_unknown_language_tags_fall_back_to_english(config: HarnessConfig) -> None:
     assert normalize_language("fr") == "en"
     assert codes("Disabled for now.", "fr", config) == ["FUTURE_TEMPORARY_PHRASE"]
+
+
+def test_taller_fence_is_not_closed_by_a_shorter_marker(config: HarnessConfig) -> None:
+    markdown = "# T\n\n````md\n```\nfor now\n```\n````\n\nProse here.\n"
+    assert codes(markdown, "en", config) == []
+    assert mask_markdown(markdown)[:8] == ["# T", "", "", "", "", "", "", ""]
+
+
+def test_frontmatter_may_end_with_dots_like_the_adr_editor(config: HarnessConfig) -> None:
+    assert codes("---\ntitle: for now\n...\n\nfor now\n", "en", config) == [
+        "FUTURE_TEMPORARY_PHRASE"
+    ]

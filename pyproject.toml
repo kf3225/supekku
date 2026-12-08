@@ -29,9 +29,15 @@ target-version = "py315"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+# Ruff 0.17.6 requires preview mode for PLR1702. Enable only explicitly selected preview rules.
+preview = true
+explicit-preview-rules = true
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "PLR1702"]
 # Japanese prose legitimately uses fullwidth parentheses.
 allowed-confusables = ["（", "）"]
+
+[tool.ruff.lint.pylint]
+max-nested-blocks = 3
 
 [tool.ty.environment]
 python-version = "3.15"

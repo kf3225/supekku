@@ -5,7 +5,9 @@ Search order: explicit ``--config`` path, ``<repo_root>/.spec-harness.jsonc``,
 (``SPEC_HARNESS_*``) override whatever the file says.
 """
 
+import json
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
@@ -44,6 +46,14 @@ ENV_LANGUAGE = "SPEC_HARNESS_LANGUAGE"
 ENV_HOST = "SPEC_HARNESS_HOST"
 ENV_RUNNER = "SPEC_HARNESS_RUNNER"
 ENV_MODEL_PREFIX = "SPEC_HARNESS_MODEL_"
+
+# Options that decide which binary runs and with which arguments. They are machine
+# dependent and a trust boundary, so a repository-local config file may not set them.
+MACHINE_OPTIONS: frozendict[str, str] = frozendict(
+    {"cli_path": "path of the claude executable", "extra_args": "extra CLI arguments"}
+)
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]/-]*")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass(frozen=True)
@@ -121,10 +131,22 @@ def validate_language(value: object, *, source: str) -> LanguageSetting:
     raise ValueError(f"{source} must be one of 'auto', 'ja', 'en'; got {value!r}")
 
 
+def validate_model(value: object, *, name: str) -> str:
+    """Validate a model alias: a non-empty token that cannot be mistaken for a CLI flag."""
+    if not isinstance(value, str) or not _MODEL_NAME.fullmatch(value.strip()):
+        raise ValueError(
+            f"{name} must be a model alias such as 'sonnet' or 'us.anthropic.claude-...-v1:0' "
+            f"(letters, digits, '.', '_', ':', '-', '/', '[', ']'); got {value!r}"
+        )
+    return value.strip()
+
+
 def validate_rel_dir(value: object, *, name: str) -> str:
     """Validate a relative directory path and return it in normalised POSIX form."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty relative path string; got {value!r}")
+    if _CONTROL_CHARS.search(value):
+        raise ValueError(f"{name} must not contain control characters; got {value!r}")
     parts = [part for part in PurePosixPath(value.strip()).parts if part not in ("", ".")]
     if not parts or PurePosixPath(value.strip()).is_absolute() or ".." in parts:
         raise ValueError(f"{name} must be a relative path without '..'; got {value!r}")
@@ -144,8 +166,12 @@ def load_config(
     if path is None:
         config = default_config(root)
     else:
+        # Only the user's own config or an explicit --config file may choose the binary.
+        trusted = config_path is not None or path == global_config_path()
         data = loads_jsonc(path.read_text(encoding="utf-8"))
-        config = _parse(data, repo_root=root, config_path=path, source=str(path))
+        config = _parse(
+            data, repo_root=root, config_path=path, source=str(path), trusted_options=trusted
+        )
     return _apply_env(config, env)
 
 
@@ -153,12 +179,15 @@ def render_config_template(
     *, spec_dir: str = DEFAULT_SPEC_DIR, adr_dir: str = DEFAULT_ADR_DIR, language: str = "auto"
 ) -> str:
     """Render a commented ``.spec-harness.jsonc`` template for ``spec-harness init``."""
+    language_json = json.dumps(validate_language(language, source="language"))
+    spec_dir_json = json.dumps(validate_rel_dir(spec_dir, name="spec_dir"))
+    adr_dir_json = json.dumps(validate_rel_dir(adr_dir, name="adr_dir"))
     return f"""{{
   // "auto" lets the Scout detect the document language per run; "ja" or "en" forces it.
-  "language": "{language}",
+  "language": {language_json},
   "paths": {{
-    "spec_dir": "{spec_dir}",
-    "adr_dir": "{adr_dir}"
+    "spec_dir": {spec_dir_json},
+    "adr_dir": {adr_dir_json}
   }},
   "host": "{DEFAULT_HOST}",
   "runner": {{
@@ -213,7 +242,14 @@ def _section(data: Mapping[str, object], key: str, *, source: str) -> dict[str, 
     return raw
 
 
-def _parse(data: object, *, repo_root: Path, config_path: Path, source: str) -> HarnessConfig:
+def _parse(
+    data: object,
+    *,
+    repo_root: Path,
+    config_path: Path,
+    source: str,
+    trusted_options: bool,
+) -> HarnessConfig:
     if not isinstance(data, dict):
         raise ValueError(f"{source}: top-level value must be an object")
     paths = _section(data, "paths", source=source)
@@ -228,10 +264,18 @@ def _parse(data: object, *, repo_root: Path, config_path: Path, source: str) -> 
                 f"{source}: runner.models has unknown role {role!r}; "
                 f"expected one of {', '.join(MODEL_ROLES)}"
             )
-        models[role] = _require_str(value, name=f"{source}: runner.models.{role}", default="")
+        models[role] = validate_model(value, name=f"{source}: runner.models.{role}")
     options_raw = runner.get("options", {})
     if not isinstance(options_raw, dict):
         raise ValueError(f"{source}: runner.options must be an object")
+    if not trusted_options:
+        for option in MACHINE_OPTIONS:
+            if option in options_raw:
+                raise ValueError(
+                    f"{source}: runner.options.{option} ({MACHINE_OPTIONS[option]}) is only "
+                    f"allowed in the user config ({global_config_path()}) or an explicit "
+                    "--config file, never in a repository-local config"
+                )
 
     return HarnessConfig(
         repo_root=repo_root,
@@ -321,6 +365,6 @@ def _apply_env(config: HarnessConfig, env: Mapping[str, str]) -> HarnessConfig:
     for role in MODEL_ROLES:
         value = env.get(ENV_MODEL_PREFIX + role.upper())
         if value:
-            models[role] = value
+            models[role] = validate_model(value, name=ENV_MODEL_PREFIX + role.upper())
     updates["models"] = frozendict(models)
     return replace(config, **updates)

@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -64,7 +65,7 @@ def test_project_config_is_loaded(tmp_path: Path, home: Path) -> None:
           "provider": "claude-cli",
           "models": { "scout": "opus" },
           "timeout_sec": 42,
-          "options": { "cli_path": "/opt/claude", "flag": true },
+          "options": { "note": "plain options are allowed anywhere" },
         },
         "retries": { "layer1_lint": 0, "layer2_review": 5 },
       }
@@ -83,8 +84,7 @@ def test_project_config_is_loaded(tmp_path: Path, home: Path) -> None:
     assert config.layer1_lint_retries == 0
     assert config.layer2_review_retries == 5
     assert isinstance(config.runner_options, frozendict)
-    assert config.runner_options["cli_path"] == "/opt/claude"
-    assert config.runner_options["flag"] is True
+    assert config.runner_options["note"] == "plain options are allowed anywhere"
     assert config.model("reviewer") == "sonnet"
     with pytest.raises(ValueError, match="Unknown model role"):
         config.model("auditor")
@@ -244,3 +244,67 @@ def test_config_is_immutable(tmp_path: Path) -> None:
     updated = replace(config, language="en")
     assert updated.language == "en"
     assert config.language == "auto"
+
+
+def test_machine_options_are_rejected_from_repository_config(tmp_path: Path, home: Path) -> None:
+    """A checked-out repository must not choose which binary runs or add CLI arguments."""
+    for option in ("cli_path", "extra_args"):
+        write_config(tmp_path, json.dumps({"runner": {"options": {option: "/bin/sh"}}}))
+        with pytest.raises(ValueError, match=re.escape(f"runner.options.{option}")):
+            load_config(tmp_path)
+
+
+def test_machine_options_are_allowed_from_user_config_and_explicit_path(
+    tmp_path: Path, home: Path
+) -> None:
+    body = '{"runner": {"options": {"cli_path": "/opt/claude", "extra_args": ["--debug"]}}}'
+    write_config(tmp_path, body)
+    with pytest.raises(ValueError, match="cli_path"):
+        load_config(tmp_path)  # repository-local: rejected
+    explicit = tmp_path / "mine.jsonc"
+    explicit.write_text(body, encoding="utf-8")
+    trusted = load_config(tmp_path, config_path=explicit)
+    assert trusted.runner_options["cli_path"] == "/opt/claude"
+    global_path = home / ".config" / "spec-harness" / "config.jsonc"
+    global_path.parent.mkdir(parents=True)
+    global_path.write_text(body, encoding="utf-8")
+    (tmp_path / CONFIG_FILENAME).unlink()
+    from_user = load_config(tmp_path)
+    assert from_user.config_path == global_path
+    assert from_user.runner_options["cli_path"] == "/opt/claude"
+    assert from_user.runner_options["extra_args"] == ["--debug"]
+
+
+@pytest.mark.parametrize("model", ["-p", "--model", "", "sonnet --danger"])
+def test_model_aliases_cannot_smuggle_cli_flags(tmp_path: Path, home: Path, model: str) -> None:
+    write_config(tmp_path, json.dumps({"runner": {"models": {"scout": model}}}))
+    with pytest.raises(ValueError, match=re.escape("runner.models.scout")):
+        load_config(tmp_path)
+    (tmp_path / CONFIG_FILENAME).unlink()
+    with pytest.raises(ValueError, match="SPEC_HARNESS_MODEL_SCOUT"):
+        load_config(tmp_path, environ={"SPEC_HARNESS_MODEL_SCOUT": model or " "})
+    write_config(
+        tmp_path, '{"runner": {"models": {"writer": "us.anthropic.claude-sonnet-4-5:v1:x"}}}'
+    )
+    assert load_config(tmp_path).models["writer"] == "us.anthropic.claude-sonnet-4-5:v1:x"
+    # Surrounding whitespace is trimmed; inner characters are not.
+    assert (
+        load_config(tmp_path, environ={"SPEC_HARNESS_MODEL_SCOUT": " haiku\n"}).models["scout"]
+        == "haiku"
+    )
+
+
+def test_paths_reject_control_characters_and_template_quotes_values(
+    tmp_path: Path, home: Path
+) -> None:
+    write_config(tmp_path, '{"paths": {"spec_dir": "docs/\\nspecs"}}')
+    with pytest.raises(ValueError, match="control characters"):
+        load_config(tmp_path)
+    template = render_config_template(spec_dir='docs/"quoted"', adr_dir="docs/決定", language="en")
+    assert '"spec_dir": "docs/\\"quoted\\""'.replace("\\_", "_") in template
+    template_path = tmp_path / "template.jsonc"
+    template_path.write_text(template, encoding="utf-8")
+    config = load_config(tmp_path, config_path=template_path)
+    assert config.spec_dir == 'docs/"quoted"'
+    assert config.adr_dir == "docs/決定"
+    assert config.language == "en"

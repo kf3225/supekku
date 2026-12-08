@@ -8,10 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from spec_harness import cli
+from spec_harness import cli, hook
 from spec_harness.config import CONFIG_FILENAME, HarnessConfig, default_config, load_config
 from spec_harness.hook import decide, run_hook
-from spec_harness.hosts.base import HookEvent
+from spec_harness.hosts.base import (
+    Allow,
+    Deny,
+    HookResponse,
+    OtherToolEvent,
+    ShellCommandEvent,
+    WriteFileEvent,
+)
 from spec_harness.hosts.claude import ClaudeHost
 from spec_harness.hosts.registry import create_host
 
@@ -42,14 +49,11 @@ def run(repo_root: Path, raw_input: str) -> int:
 def test_parse_hook_input_normalises_tool_names() -> None:
     host = ClaudeHost()
     event = host.parse_hook_input(write_event(Path("/x/docs/specs/a.md"), "MultiEdit"))
-    assert event == HookEvent(
-        kind="write_file", tool_name="MultiEdit", target_path="/x/docs/specs/a.md"
-    )
+    assert event == WriteFileEvent(tool_name="MultiEdit", target_path="/x/docs/specs/a.md")
     bash = host.parse_hook_input(bash_event("cat foo"))
-    assert bash == HookEvent(kind="shell_command", tool_name="Bash", command="cat foo")
+    assert bash == ShellCommandEvent(tool_name="Bash", command="cat foo")
     other = host.parse_hook_input(json.dumps({"tool_name": "Read", "tool_input": {}}))
-    assert other.kind == "other"
-    assert host.format_deny("no") == host.format_deny("no")
+    assert other == OtherToolEvent(tool_name="Read")
     assert host.format_deny("no").exit_code == 2
     assert host.format_allow().exit_code == 0
     with pytest.raises(ValueError):
@@ -77,34 +81,39 @@ def test_writes_outside_spec_dir_are_allowed(repo: Path) -> None:
     assert run(repo, write_event(repo / "docs" / "specs" / ".." / "x.md")) == 0
 
 
-def test_decide_uses_the_configured_spec_dir(repo: Path) -> None:
+def test_decide_is_a_sum_type_and_uses_the_configured_spec_dir(repo: Path) -> None:
     (repo / "design").mkdir()
     config = load_config(repo)
     assert config.spec_dir == "docs/specs"
+    event = WriteFileEvent(tool_name="Write", target_path=str(repo / "design" / "a.md"))
+    assert decide(event, repo_root=repo, config=config) == Allow()
+    custom: HarnessConfig = HarnessConfig(repo_root=repo, spec_dir="design")
+    blocked = decide(event, repo_root=repo, config=custom)
+    assert isinstance(blocked, Deny)
+    assert blocked.target == "design/a.md"
+    assert "spec-harness run" in blocked.message
+    assert decide(OtherToolEvent(tool_name="Read"), repo_root=repo, config=custom) == Allow()
     assert (
         decide(
-            HookEvent(
-                kind="write_file", tool_name="Write", target_path=str(repo / "design" / "a.md")
-            ),
+            ShellCommandEvent(tool_name="Bash", command="cat README.md"),
             repo_root=repo,
-            config=config,
+            config=custom,
         )
-        is None
+        == Allow()
     )
-    custom: HarnessConfig = HarnessConfig(repo_root=repo, spec_dir="design")
-    blocked = decide(
-        HookEvent(kind="write_file", tool_name="Write", target_path=str(repo / "design" / "a.md")),
-        repo_root=repo,
-        config=custom,
-    )
-    assert blocked is not None and blocked.exit_code == 2
 
 
-def test_shell_commands_spec_harness_is_always_allowed(repo: Path) -> None:
+def test_harness_calls_without_writing_redirections_are_allowed(repo: Path) -> None:
     for command in (
         "spec-harness run --spec docs/specs/auth.md --instruction-file /tmp/i.md",
-        "uvx spec-harness run --spec docs/specs/auth.md",
+        "uvx --from git+https://github.com/kf3225/supekku spec-harness run "
+        "--spec docs/specs/auth.md",
+        "uv tool run spec-harness lint docs/specs/auth.md",
+        "/usr/local/bin/spec-harness lint docs/specs/auth.md",
+        "python3 -m spec_harness.cli lint docs/specs/auth.md",
         "cat /tmp/spec_instruction.md && spec-harness run --spec docs/specs/auth.md",
+        "cd docs/specs && spec-harness run --spec auth.md --instruction x",
+        "spec-harness run --spec docs/specs/auth.md --instruction 'returns > 100 items'",
     ):
         assert run(repo, bash_event(command)) == 0, command
 
@@ -114,7 +123,7 @@ def test_shell_commands_writing_into_spec_dir_are_blocked(
 ) -> None:
     for command in (
         "echo hi > docs/specs/auth.md",
-        "echo hi >> docs/specs/auth.md",
+        "echo hi >>docs/specs/auth.md",
         "tee docs/specs/auth.md <<< x",
         "sed -i 's/a/b/' docs/specs/auth.md",
         "perl -i -pe 's/a/b/' docs/specs/auth.md",
@@ -122,9 +131,24 @@ def test_shell_commands_writing_into_spec_dir_are_blocked(
         "cp draft.md docs/specs/auth.md",
         "python3 -c \"open('docs/specs/auth.md','w').write('x')\"",
         "python -c \"import pathlib; pathlib.Path('docs/specs/auth.md').write_text('x')\"",
+        "spec-harness run --spec docs/specs/auth.md --instruction x > docs/specs/log.md",
     ):
         assert run(repo, bash_event(command)) == 2, command
         assert "spec-harness run" in capsys.readouterr().err
+
+
+def test_mentioning_spec_harness_does_not_disable_the_check(repo: Path) -> None:
+    for command in (
+        "echo note > docs/specs/auth.md # spec-harness",
+        'echo "spec-harness" > docs/specs/auth.md',
+        "echo spec-harness && tee docs/specs/auth.md",
+        "cat x | tee docs/specs/auth.md; spec-harness run --spec docs/specs/auth.md",
+        "SOURCE=spec-harness sh -c 'echo > docs/specs/auth.md'",
+        "nospec-harness run --spec docs/specs/auth.md > docs/specs/out.md",
+        "spec-harnessx run --spec docs/specs/auth.md | tee docs/specs/out.md",
+        "spec-harness --help # first command\ntee docs/specs/out.md",
+    ):
+        assert run(repo, bash_event(command)) == 2, command
 
 
 def test_shell_commands_reading_or_unrelated_are_allowed(repo: Path) -> None:
@@ -135,8 +159,25 @@ def test_shell_commands_reading_or_unrelated_are_allowed(repo: Path) -> None:
         "mv draft.md docs/other.md",
         'python -c "print(1)"',
         "cat docs/auth.md | tee summary.md",
+        "cat docs/specs/auth.md > summary.md",
+        "echo '>' docs/specs/auth.md",
+        "echo 'Notes:\ntee docs/specs/out.md'",
     ):
         assert run(repo, bash_event(command)) == 0, command
+
+
+def test_host_formats_denial(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class CustomHost(ClaudeHost):
+        def format_deny(self, message: str) -> HookResponse:
+            return HookResponse(exit_code=7, stdout=f"custom: {message}")
+
+    monkeypatch.setattr(hook, "create_host", lambda _: CustomHost())
+    assert run(repo, write_event("docs/specs/auth.md")) == 7
+    output = capsys.readouterr()
+    assert output.out.startswith("custom: Direct edits")
+    assert output.err == ""
 
 
 def test_other_tools_and_empty_input_are_allowed(
@@ -208,6 +249,7 @@ def test_hook_does_not_load_pydantic(tmp_path: Path) -> None:
         assert not [m for m in loaded if m.startswith("pydantic")], loaded
         assert "spec_harness.schemas" not in sys.modules
         assert "spec_harness.runners" not in sys.modules
+        assert "spec_harness.pipeline" not in sys.modules
         assert "spec_harness.cli" in sys.modules
         print("OK")
         """

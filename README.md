@@ -119,15 +119,20 @@ Frontmatter・コードブロック・インラインコード・URL を除外�
 
 `spec-harness hook --host claude` は stdin の PreToolUse イベントを読み、
 設計書ディレクトリ配下の `.md` への `Write` / `Edit` / `MultiEdit`、および
-`docs/specs/` への書き込み系 `Bash`（`>`, `tee`, `sed -i`, `mv`, `python -c` ...）を
-exit code 2 でブロックします。`spec-harness` を含むコマンドは常に許可します。
-このサブコマンドは `pydantic` を一切ロードしない軽量パスです。
+同ディレクトリを対象とする一般的な `Bash` の書き込みを終了コード `2` でブロックします。
+`spec-harness run` 自体は対象外ですが、同じ行の別コマンドや出力リダイレクトも個別に検査します。
+この Hook は誤編集を防ぐためのもので、任意のシェル実行を制限するサンドボックスではありません。
+`pydantic` は読み込みません。
 
 ## 設定 (`.spec-harness.jsonc`)
 
 探索順: `--config` → `<repo>/.spec-harness.jsonc` → `~/.config/spec-harness/config.jsonc` → デフォルト。
 環境変数 `SPEC_HARNESS_LANGUAGE`, `SPEC_HARNESS_HOST`, `SPEC_HARNESS_RUNNER`,
 `SPEC_HARNESS_MODEL_SCOUT` / `_WRITER` / `_REVIEWER` で上書きできます。
+
+実行ファイルを選ぶ `runner.options.cli_path` と追加引数を指定する `runner.options.extra_args` は、
+ユーザー設定か `--config` で明示した信頼できるファイルでのみ指定できます。
+自動検出されるリポジトリ設定にこれらの項目があるとエラーになります。
 
 ```jsonc
 {
@@ -138,7 +143,7 @@ exit code 2 でブロックします。`spec-harness` を含むコマンドは�
     "provider": "claude-cli",
     "models": { "scout": "haiku", "writer": "sonnet", "reviewer": "sonnet" },
     "timeout_sec": 300,
-    "options": {} // "cli_path": "/opt/claude", "extra_args": ["..."]
+    "options": {}
   },
   "retries": { "layer1_lint": 2, "layer2_review": 2 },
   "lint": {
@@ -162,8 +167,9 @@ exit code 2 でブロックします。`spec-harness` を含むコマンドは�
 ## ADR の扱い
 
 - 新しい ADR は `docs/adr/0001-<slug>.md` の形式で、既存の最大番号 + 1 で採番されます。
-- 既存 ADR は書き換えません。Writer が `existing_adr_path` を指定した場合、
-  Frontmatter の `related_specs` に不足している設計書パスだけを追記します（Frontmatter が無ければ先頭に最小の Frontmatter を挿入）。
+- Writer が `existing_adr_path` を指定した場合、既存 ADR の本文はそのままに、Frontmatter の
+  `related_specs` に不足している設計書パスだけを追記します。Frontmatter がなければ先頭に追加します。
+  指定された ADR が見つからなければ Writer に差し戻し、新規 ADR に置き換えません。
 - ADR の Frontmatter（`adr_id`, `title`, `status`, `related_specs`）が `ADR → 設計書` の参照を担います。
 
 ## 開発
