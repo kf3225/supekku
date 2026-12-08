@@ -32,6 +32,27 @@ uvx --from git+https://github.com/kf3225/supekku spec-harness --help
 
 前提: Python 3.15 以上（`uv` が自動で用意します）、`claude` CLI がログイン済みであること。
 
+### Skill として追加する（`npx skills add`）
+
+このリポジトリは [Agent Skills](https://agentskills.io) 形式の Skill `stateless-spec-writer`
+（`src/spec_harness/assets/stateless-spec-writer/SKILL.md`）を同梱しています。
+[Vercel Labs の skills CLI](https://github.com/vercel-labs/skills) で、任意のリポジトリ・任意のエージェント
+（Claude Code、pi、Codex CLI など `~/.agents/skills/` や `.agents/skills/` を見るもの全て）に追加できます。
+
+```sh
+npx skills add kf3225/supekku --list                    # 内容確認
+npx skills add kf3225/supekku                          # カレントリポジトリに追加（対話的に agent を選択）
+npx skills add kf3225/supekku -g                       # ユーザー全体に追加（~/.agents/skills など）
+npx skills add kf3225/supekku -a claude-code -y        # agent を明示して確認を省略
+```
+
+Skill は「前提の確認 → リポジトリの設定 (`paths.spec_dir`) を把握 → 指示文を書く → `spec-harness run` → 結果を報告」
+という手順をエージェントに教えるだけの薄いもので、実体は `spec-harness` CLI です。
+CLI は別途 `uv tool install git+https://github.com/kf3225/supekku` で導入してください。
+Claude Code で設計書への直接編集も防ぎたい場合は、リポジトリごとに `spec-harness init`、または
+`spec-harness init --global` で Hook を導入します（他のエージェントでは Skill の指示に従って
+直接編集しない運用になります）。
+
 ### プロジェクトへの導入
 
 ```sh
@@ -40,7 +61,8 @@ spec-harness init            # .spec-harness.jsonc と .claude/ を生成
 spec-harness init --global   # ~/.claude/ に SKILL.md と Hook を導入
 ```
 
-`init` は `.spec-harness.jsonc`（未存在時のみ）、`.claude/skills/stateless-spec-writer/SKILL.md`、
+`init` は `.spec-harness.jsonc`（未存在時のみ）、`.claude/skills/stateless-spec-writer/SKILL.md`
+（`npx skills add` が見つけるのと同じファイル）、
 および `.claude/settings.json` の `PreToolUse` Hook（`Write|Edit|MultiEdit|Bash` → `spec-harness hook --host claude`）
 を既存設定を壊さずにマージします。Hook は設計書ディレクトリへの直接編集をブロックし、
 `spec-harness run` へ誘導します（設定も `docs/specs` も無いリポジトリでは何もしません）。

@@ -8,7 +8,8 @@ from typing import Any
 from spec_harness.hosts.base import HookEvent, HookResponse
 from spec_harness.persist import atomic_write_text
 
-SKILL_DIR = Path(".claude/skills/stateless-spec-writer")
+SKILL_NAME = "stateless-spec-writer"
+SKILL_DIR = Path(".claude/skills") / SKILL_NAME
 SETTINGS_PATH = Path(".claude/settings.json")
 HOOK_MATCHER = "Write|Edit|MultiEdit|Bash"
 HOOK_COMMAND = "spec-harness hook --host claude"
@@ -16,8 +17,13 @@ WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit"})
 
 
 def read_skill_template() -> str:
-    """Return the bundled ultra-thin SKILL.md template."""
-    return files("spec_harness.assets").joinpath("SKILL.md").read_text(encoding="utf-8")
+    """Return the bundled skill (``assets/stateless-spec-writer/SKILL.md``).
+
+    The same file is what ``npx skills add <this repository>`` discovers, so the skill
+    placed by ``init`` and the skill installed through the Agent Skills CLI never diverge.
+    """
+    resource = files("spec_harness.assets").joinpath(SKILL_NAME, "SKILL.md")
+    return resource.read_text(encoding="utf-8")
 
 
 def load_settings(path: Path) -> dict[str, Any]:

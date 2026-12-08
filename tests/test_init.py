@@ -5,7 +5,13 @@ import pytest
 
 from spec_harness import cli
 from spec_harness.config import CONFIG_FILENAME, load_config
-from spec_harness.hosts.claude import HOOK_COMMAND, HOOK_MATCHER, ClaudeHost, merge_settings
+from spec_harness.hosts.claude import (
+    HOOK_COMMAND,
+    HOOK_MATCHER,
+    ClaudeHost,
+    merge_settings,
+    read_skill_template,
+)
 from spec_harness.init_cmd import run_init
 from spec_harness.persist import atomic_write_text
 
@@ -152,3 +158,24 @@ def test_cli_init_reports_created_paths(
     assert config.language == "en"
     assert config.adr_dir == "decisions"
     assert ClaudeHost().name == "claude"
+
+
+def test_skill_is_discoverable_by_npx_skills() -> None:
+    """Exactly one SKILL.md lives in the repo, named after its directory (Agent Skills spec)."""
+    repo_root = Path(__file__).resolve().parents[1]
+    skip = {".venv", ".git", ".ruff_cache", ".pytest_cache", "__pycache__"}
+    skills = [
+        path
+        for path in repo_root.rglob("SKILL.md")
+        if not any(part in skip for part in path.relative_to(repo_root).parts)
+    ]
+    (skill,) = skills
+    assert skill.parent.name == "stateless-spec-writer"
+    assert skill.parent.parent.name == "assets"
+    text = skill.read_text(encoding="utf-8")
+    frontmatter = text.split("---", 2)[1]
+    assert "name: stateless-spec-writer\n" in frontmatter
+    description = next(line for line in frontmatter.splitlines() if line.startswith("description:"))
+    assert len(description) <= 1024 and "design spec" in description
+    assert read_skill_template() == text
+    assert "npx skills" not in text  # the skill itself must not depend on the installer
